@@ -1,36 +1,38 @@
 import os
-from math import gcd, isqrt
+from math import gcd, isqrt, prod
 
 
-def _primes(limit):
-    sieve = bytearray(b"\x01") * limit
-    sieve[0:2] = b"\x00\x00"
-    for i in range(2, isqrt(limit) + 1):
-        if sieve[i]:
-            sieve[i * i:limit:i] = b"\x00" * len(range(i * i, limit, i))
-    return [i for i in range(3, limit, 2) if sieve[i]]
+def _odd_primes(lim):
+    half = lim // 2
+    flags = bytearray(b"\x01") * half
+    flags[0] = 0
+    top = isqrt(lim)
+    p = 3
+    while p <= top:
+        if flags[p // 2]:
+            start = p * p // 2
+            flags[start:half:p] = b"\x00" * len(range(start, half, p))
+        p += 2
+    return [2 * i + 1 for i in range(1, half) if flags[i]]
 
 
-# Odd primes below 10000 packed into primorial chunks (product < 2^62):
-# one gcd against the full primorial finds every small factor at once.
-_CHUNKS = []
-_prod = 1
-_ps = []
-for _p in _primes(10000):
-    if _prod > (1 << 62) // _p:
-        _CHUNKS.append((_prod, _ps))
-        _prod = 1
-        _ps = []
-    _prod *= _p
-    _ps.append(_p)
-_CHUNKS.append((_prod, _ps))
-_PALL = 1
-for _prod, _ps in _CHUNKS:
-    _PALL *= _prod
+# Chunk odd primes < 10000 (chunk product < 2^62); one gcd vs the
+# grand product exposes every small factor at once.
+CHUNKS = []
+acc = 1
+grp = []
+for p in _odd_primes(10000):
+    if acc > (1 << 62) // p:
+        CHUNKS.append((acc, grp))
+        acc = 1
+        grp = []
+    acc *= p
+    grp.append(p)
+CHUNKS.append((acc, grp))
+PALL = prod(cp for cp, _ in CHUNKS)
 
-# Deterministic Miller-Rabin: proven base sets by size, the last one
-# deciding every n < 2^64.
-_TIERS = (
+# Deterministic Miller-Rabin tiers (last decides all n < 2^64).
+TIERS = (
     (2047, (2,)),
     (1373653, (2, 3)),
     (9080191, (31, 73)),
@@ -41,69 +43,71 @@ _TIERS = (
     (3474749660383, (2, 3, 5, 7, 11, 13, 17)),
     (3825123056546413051, (2, 3, 5, 7, 11, 13, 17, 19, 23)),
 )
-_B64 = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+BASES64 = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 
 
-def _is_prime(n):
-    # n is odd, > 1, coprime to every prime below 10000.
+def _prime(n):
+    # n odd, > 1, no prime factor below 10000.
     d = n - 1
-    r = (d & -d).bit_length() - 1
-    d >>= r
-    bases = _B64
-    for lim, bs in _TIERS:
-        if n < lim:
-            bases = bs
+    s = (d & -d).bit_length() - 1
+    d >>= s
+    for bound, bases in TIERS:
+        if n < bound:
             break
+    else:
+        bases = BASES64
     for a in bases:
         a %= n
-        if a == 0:
+        if a < 2:
             continue
         x = pow(a, d, n)
         if x == 1 or x == n - 1:
             continue
-        for _ in range(r - 1):
+        ok = False
+        for _ in range(s - 1):
             x = x * x % n
             if x == n - 1:
+                ok = True
                 break
-        else:
+        if not ok:
             return False
     return True
 
 
-def _fermat(n, budget=48):
-    # Products of two close primes (and squares) split in a few steps.
-    a = isqrt(n)
-    if a * a == n:
-        return a
-    a += 1
-    b2 = a * a - n
-    for _ in range(budget):
-        if b2 & 15 in (0, 1, 4, 9):
-            b = isqrt(b2)
-            if b * b == b2:
-                return a - b
-        b2 += 2 * a + 1
-        a += 1
+def _fermat_split(n, tries=48):
+    root = isqrt(n)
+    if root * root == n:
+        return root
+    cand = root + 1
+    gap = cand * cand - n
+    left = tries
+    while left:
+        if gap & 15 in (0, 1, 4, 9):
+            other = isqrt(gap)
+            if other * other == gap:
+                return cand - other
+        gap += cand + cand + 1
+        cand += 1
+        left -= 1
     return None
 
 
-def _rho(n):
-    # Pollard-Brent, constants c = 1, 2, 3, ..., a gcd every 256 steps,
-    # the product taken mod n once per 8 steps. The sign of (x - y)
-    # is irrelevant to gcd, so no abs branch is needed.
-    g = gcd
+def _rho_split(n):
+    # Pollard-Brent, addend 1, 2, 3, ...; gcd every 256 steps, product
+    # reduced once per 8 factors (gcd ignores sign: no abs needed).
+    gg = gcd
     c = 1
     while True:
         y = 2
         r = 1
         q = 1
-        gg = 1
+        g = 1
         x = 0
         ys = 0
-        while gg == 1:
+        while g == 1:
             x = y
-            rr = r
-            while rr >= 8:
+            t = r
+            while t >= 8:
                 y = (y * y + c) % n
                 y = (y * y + c) % n
                 y = (y * y + c) % n
@@ -112,12 +116,12 @@ def _rho(n):
                 y = (y * y + c) % n
                 y = (y * y + c) % n
                 y = (y * y + c) % n
-                rr -= 8
-            while rr:
+                t -= 8
+            while t:
                 y = (y * y + c) % n
-                rr -= 1
+                t -= 1
             k = 0
-            while k < r and gg == 1:
+            while k < r and g == 1:
                 ys = y
                 m = r - k
                 if m > 256:
@@ -144,96 +148,94 @@ def _rho(n):
                     y = (y * y + c) % n
                     q = q * (x - y) % n
                     m -= 1
-                gg = g(q, n)
+                g = gg(q, n)
                 k += 256
             r <<= 1
-        if gg == n:
-            gg = 1
-            while gg == 1:
+        if g == n:
+            g = 1
+            while g == 1:
                 ys = (ys * ys + c) % n
-                gg = g(x - ys, n)
-        if gg != n:
-            return gg
+                g = gg(x - ys, n)
+        if g != n:
+            return g
         c += 1
 
 
-def _fac(m, out):
-    # Add m's prime factorization to out (prime -> count). Invariant:
-    # m is odd and coprime to every prime below 10000.
-    if m == 1:
-        return
-    s = isqrt(m)
-    if s * s == m:
-        tmp = {}
-        _fac(s, tmp)
-        for p, e in tmp.items():
-            out[p] = out.get(p, 0) + 2 * e
-        return
-    if m < 100140049 or _is_prime(m):
-        # A composite coprime to the primes below 10000 needs two
-        # factors of at least 10007, so below 10007^2 it is prime.
-        out[m] = out.get(m, 0) + 1
-        return
-    d = _fermat(m)
-    if d is None or not 1 < d < m:
-        d = _rho(m)
-    _fac(d, out)
-    _fac(m // d, out)
+def _factor_counts(m):
+    # Prime -> exponent for m (odd, coprime to primes < 10000),
+    # explicit stack instead of recursion.
+    counts = {}
+    stack = [m]
+    root_of = isqrt
+    while stack:
+        cur = stack.pop()
+        if cur == 1:
+            continue
+        root = root_of(cur)
+        if root * root == cur:
+            stack.append(root)
+            stack.append(root)
+            continue
+        if cur < 100140049 or _prime(cur):
+            counts[cur] = counts.get(cur, 0) + 1
+            continue
+        div = _fermat_split(cur)
+        if div is None or not 1 < div < cur:
+            div = _rho_split(cur)
+        stack.append(div)
+        stack.append(cur // div)
+    return counts
 
 
 def sigma(n):
-    # Sum of all positive divisors of n, 1 and n included.
-    ans = 1
+    total = 1
     if n & 1 == 0:
-        e = (n & -n).bit_length() - 1
-        ans = (1 << (e + 1)) - 1
-        n >>= e
+        e2 = (n & -n).bit_length() - 1
+        total = (1 << (e2 + 1)) - 1
+        n >>= e2
         if n == 1:
-            return ans
-    g = gcd(n, _PALL)
-    if g > 1:
-        grem = g
-        for prod, ps in _CHUNKS:
-            cg = gcd(grem, prod)
-            if cg > 1:
-                for p in ps:
-                    if cg % p == 0:
-                        term = 1
-                        ssum = 1
-                        while True:
-                            qq, rem = divmod(n, p)
-                            if rem:
-                                break
-                            n = qq
-                            term *= p
-                            ssum += term
-                        ans *= ssum
-                        if n == 1:
-                            return ans
-                grem //= cg
-                if grem == 1:
-                    break
+            return total
+    common = gcd(n, PALL)
+    if common > 1:
+        rest = common
+        for cp, members in CHUNKS:
+            if rest == 1:
+                break
+            hit = gcd(rest, cp)
+            if hit == 1:
+                continue
+            for p in members:
+                if hit % p:
+                    continue
+                exp = 0
+                while True:
+                    quo, rem = divmod(n, p)
+                    if rem:
+                        break
+                    n = quo
+                    exp += 1
+                total *= (p ** (exp + 1) - 1) // (p - 1)
+                if n == 1:
+                    return total
+            rest //= hit
     if n > 1:
-        counts = {}
-        _fac(n, counts)
-        for p, e in counts.items():
-            ans *= (p + 1) if e == 1 else (p ** (e + 1) - 1) // (p - 1)
-    return ans
+        for p, exp in _factor_counts(n).items():
+            total *= (p + 1) if exp == 1 else (p ** (exp + 1) - 1) // (p - 1)
+    return total
 
 
 def solve(data):
     toks = data.split()
     if not toks:
         return b""
-    n = int(toks[0])
-    cache = {}
+    memo = {}
     lines = []
-    for tok in toks[1:1 + n]:
+    for tok in toks[1:1 + int(toks[0])]:
         v = int(tok)
-        s = cache.get(v)
+        s = memo.get(v)
         if s is None:
             s = str(sigma(v)).encode()
-            cache[v] = s
+            memo[v] = s
         lines.append(s)
     return b"\n".join(lines) + b"\n"
 
@@ -245,17 +247,12 @@ def main():
         names = os.listdir(idir)
     except OSError:
         names = []
-    name = None
-    for nm in names:
-        if nm.endswith(".in"):
-            name = nm
-            break
+    name = next((nm for nm in names if nm.endswith(".in")), None)
     if name is not None:
-        with open(os.path.join(idir, name), "rb") as f:
-            data = f.read()
-        out = solve(data)
-        with open(os.path.join(odir, name[:-3] + ".out"), "wb") as f:
-            f.write(out)
+        with open(os.path.join(idir, name), "rb") as fh:
+            payload = fh.read()
+        with open(os.path.join(odir, name[:-3] + ".out"), "wb") as fh:
+            fh.write(solve(payload))
     else:
         import sys
 
